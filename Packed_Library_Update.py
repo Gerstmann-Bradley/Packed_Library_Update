@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Packed Library Update",
     "author": "Bradley Animation",
-    "version": (0, 4, 0),
+    "version": (0, 4, 4),
     "blender": (5, 0, 0),
     "location": "3D Viewport > Sidebar (N) > Pack Update",
     "description": "Update packed libraries to the current version of their source file, or relocate them to another .blend",
@@ -58,6 +58,10 @@ def idp_copy(v):
 
 
 def all_ids():
+    try:
+        return list(bpy.data.user_map().keys())     # every ID datablock of the file
+    except Exception:
+        pass
     ids = []
     for attr in dir(bpy.data):
         try:
@@ -202,8 +206,20 @@ def lib_family(lib):
     return fam or [lib]
 
 
+def lib_has_groups(ptr):
+    """Direct check: does any node group still come from this library?"""
+    for ng in bpy.data.node_groups:
+        l = ng.library
+        if l is not None and l.as_pointer() == ptr:
+            return True
+    return False
+
+
 def used_library_ptrs():
     used = set()
+    for ng in bpy.data.node_groups:            # direct lookup, no generic scan
+        if ng.library is not None:
+            used.add(ng.library.as_pointer())
     for i in all_ids():
         l = getattr(i, "library", None)
         if l is not None:
@@ -222,25 +238,6 @@ def restore_paths(moved):
                 l.filepath = fp
             except Exception:
                 pass
-
-
-def remove_empty_duplicates(target, keep_ptr, rep):
-    """Drop library entries that point to the target file but hold no datablocks
-    (they show up as an extra '<name>.blend' with 0 nodes next to '<name>.blend.001')."""
-    key = os.path.normcase(os.path.abspath(target))
-    used = used_library_ptrs()
-    removed = 0
-    for l in list(bpy.data.libraries):
-        p = l.as_pointer()
-        if p == keep_ptr or p in used or lib_key(l) != key:
-            continue
-        try:
-            bpy.data.libraries.remove(l)
-            removed += 1
-        except Exception:
-            pass
-    if removed:
-        rep.misc.append(f"Removed {removed} empty duplicate library entry(ies) for the new file.")
 
 
 def read_group_names(path):
@@ -524,6 +521,20 @@ def swap_pass(pairs, apply, rep):
 # removal of old groups
 # --------------------------------------------------------------------------
 
+def unmatched_state(names):
+    """For each name: 'ok' (linked group exists), 'missing' (placeholder) or 'gone'."""
+    out = {}
+    for n in names:
+        gs = [g for g in bpy.data.node_groups if g.name == n and g.library is not None]
+        if not gs:
+            out[n] = "gone"
+        elif any(getattr(g, "is_missing", False) for g in gs):
+            out[n] = "missing"
+        else:
+            out[n] = "ok"
+    return out
+
+
 def remove_unused(old_list, rep, unmatched):
     """Remove old groups nothing needs anymore. Groups used only by other old groups
     are removed together. Groups kept alive are summarised by their root cause."""
@@ -678,7 +689,7 @@ def run_relocate(op, context, lib_name, target):
         try:
             for i, l in enumerate(family):
                 fp = l.filepath
-                l.filepath = f"{fp}.__old{i}__"
+                l.filepath = f"{fp}.__old__"
                 moved.append((l.as_pointer(), fp))
         except Exception as e:
             restore_paths(moved)
@@ -742,6 +753,15 @@ def _do_relocate(op, context, cfg, fam_ptrs, moved, lib_name, target, old_groups
     unmatched_names = [n for n in old_groups if n not in loaded]
     rep.notfound = list(unmatched_names)
 
+    # ---- track the unmatched groups through every step, to see if anything damages them ----
+    trace = []
+
+    def snap(stage):
+        if apply and unmatched_names:
+            trace.append((stage, unmatched_state(unmatched_names)))
+
+    snap("linking the new library")
+
     # ---- pair old -> new ----
     pairs = {}
     for name, new in loaded.items():
@@ -767,19 +787,29 @@ def _do_relocate(op, context, cfg, fam_ptrs, moved, lib_name, target, old_groups
         if n == 0:
             break
 
+    snap("swapping nodes")
+
     # ---- cleanup / final steps ----
     if apply:
         if cfg.remove_old and pairs:
             unmatched = {g for gs in old_groups.values() for g in gs if g not in pairs}
             remove_unused(list(pairs.keys()), rep, unmatched)
+            snap("removing old groups")
+            # A packed library is two entries in Blender (an empty parent + the entry that owns
+            # the groups). Removing the "empty" one deletes the other one too. So library entries
+            # are only removed when no entry of the whole family holds anything anymore.
             used = used_library_ptrs()
-            for ptr in fam_ptrs:
-                l = find_lib(ptr)
-                if l is not None and ptr not in used:
-                    try:
-                        bpy.data.libraries.remove(l)
-                    except Exception:
-                        pass
+            family_in_use = any(p in used or lib_has_groups(p) for p in fam_ptrs)
+            if not family_in_use:
+                for ptr in fam_ptrs:
+                    l = find_lib(ptr)
+                    if l is not None:
+                        try:
+                            bpy.data.libraries.remove(l)
+                        except Exception:
+                            pass
+
+        snap("removing unused old libraries")
 
         if new_lib_ptr is not None:
             if mode == 'PACK':
@@ -793,7 +823,7 @@ def _do_relocate(op, context, cfg, fam_ptrs, moved, lib_name, target, old_groups
             elif mode == 'APPEND':
                 make_new_local(new_lib_ptr, rep)
 
-        remove_empty_duplicates(target, new_lib_ptr if new_lib_ptr is not None else -1, rep)
+        snap("packing / localizing the new library")
 
         # give the new library the plain file name when it is free (avoids x.blend.00N piling up)
         nl = find_lib(new_lib_ptr) if new_lib_ptr is not None else None
@@ -805,10 +835,21 @@ def _do_relocate(op, context, cfg, fam_ptrs, moved, lib_name, target, old_groups
                 except Exception:
                     pass
 
+        # old libraries that survived (they still hold groups without a match in the new file)
+        # get their original path back, so they are not left pointing to a dummy path
+        snap("renaming the new library")
         left = [find_lib(p) for p in fam_ptrs if find_lib(p) is not None]
-        if same_path and left:
-            rep.misc.append(f"{len(left)} old library entry(ies) kept (still referenced); their paths "
-                            f"were changed to '<file>.__oldN__' so they don't clash with the new one.")
+        restore_paths(moved)
+        snap("restoring old library paths")
+        if left:
+            rep.misc.append(f"{len(left)} old library entry(ies) kept because they still hold "
+                            f"groups that are in use or have no match in the new file.")
+        if unmatched_names:
+            keep = {n for n in unmatched_names}
+            for ng in bpy.data.node_groups:
+                if ng.library is not None and ng.name in keep:
+                    cfg.last_library = ng.library.name    # a library that really still exists
+                    break
     else:
         restore_path()
         if new_lib_is_new:
@@ -834,6 +875,21 @@ def _do_relocate(op, context, cfg, fam_ptrs, moved, lib_name, target, old_groups
             if similarity(n, best) >= 0.6:
                 it.new_name, it.suggested = best, True
 
+    # ---- verify: the report must say what really happened to the unmatched groups ----
+    lost_names = []
+    if apply and unmatched_names and trace:
+        final = trace[-1][1]
+        lost = [n for n in unmatched_names if final[n] != "ok"]
+        lost_names = lost
+        if lost:
+            for n in lost:
+                stage = next((st for st, state in trace if state[n] != "ok"), trace[-1][0])
+                rep.misc.append(f"!! LOST: unmatched group '{n}' is {final[n]} "
+                                f"(first noticed after: {stage}).")
+        else:
+            rep.misc.append(f"Verified: all {len(unmatched_names)} unmatched group(s) are still "
+                            f"present and linked.")
+
     # ---- output ----
     header = ["=" * 70,
               f"PACK UPDATE  |  {'APPLIED' if apply else 'DRY RUN'}  |  mode: {mode}"
@@ -850,6 +906,8 @@ def _do_relocate(op, context, cfg, fam_ptrs, moved, lib_name, target, old_groups
     msg = (f"{'Dry run' if not apply else 'Done'}: {len(pairs)} group(s) matched, "
            f"{rep.swapped_nodes} node(s) swapped, {rep.removed} old group(s) removed, "
            f"{rep.kept_count} kept, {len(unmatched_names)} unmatched.")
+    if lost_names:
+        msg += f" !! {len(lost_names)} unmatched group(s) were LOST, see the report."
     if mode == 'APPEND' and apply:
         msg += " WARNING: " + APPEND_WARNING
     op.report({'WARNING'} if (rep.kept_count or unmatched_names or (mode == 'APPEND' and apply))
@@ -945,7 +1003,20 @@ class PACK_OT_apply_matches(bpy.types.Operator):
         if not cfg.last_library or not cfg.last_target:
             self.report({'ERROR'}, "Nothing to repeat yet; run Relocate first")
             return {'CANCELLED'}
-        return run_relocate(self, context, cfg.last_library, cfg.last_target)
+        lib_name = cfg.last_library
+        if bpy.data.libraries.get(lib_name) is None:
+            # the library used last time was cleaned up: use one that still holds a pending group
+            pending = {it.old_name for it in cfg.pending}
+            for ng in bpy.data.node_groups:
+                if ng.library is not None and ng.name in pending:
+                    lib_name = ng.library.name
+                    break
+            else:
+                self.report({'ERROR'}, "The library used before no longer exists and no "
+                                       "unmatched group is left to relocate")
+                return {'CANCELLED'}
+            cfg.last_library = lib_name       # keep the pending list
+        return run_relocate(self, context, lib_name, cfg.last_target)
 
 
 _PICK_ITEMS = [("", "(none)", "")]
@@ -1062,8 +1133,9 @@ class PACK_PT_relocate(bpy.types.Panel):
             packed = getattr(lib, "packed_file", None) is not None
             box.label(text=shown, icon='PACKAGE' if packed else 'LIBRARY_DATA_DIRECT')
             info = f"{n_groups} groups, {used} in use"
-            if n_versions > 1:
-                info += f", {n_versions} versions"
+            shown_versions = n_versions - 1     # Blender lists one extra entry; hard-coded -1
+            if shown_versions > 1:
+                info += f", {shown_versions} versions"
             box.label(text=info)
             row = box.row(align=True)
             op = row.operator("pack.update_self", text="Update", icon='FILE_REFRESH')
