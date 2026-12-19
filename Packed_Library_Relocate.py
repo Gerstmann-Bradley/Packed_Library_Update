@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Packed Library Relocate",
     "author": "Bradley Animation",
-    "version": (0, 3, 0),
+    "version": (0, 3, 1),
     "blender": (5, 0, 0),
     "location": "3D Viewport > Sidebar (N) > Pack Relocate",
     "description": "Relocate packed libraries and Update assets to their latest version",
@@ -9,13 +9,18 @@ bl_info = {
 }
 
 import os
+import re
 import difflib
+from datetime import datetime
 import bpy
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, IntProperty,
                        PointerProperty, StringProperty)
 
 REPORT_TEXT = "PackRelocate_Report"
 MAX_LOCS = 6
+MAX_HISTORY = 5                      # how many runs the report text keeps (newest first)
+RUN_MARK = "##### RUN "              # first line of every run inside the report text
+APPEND_WARNING = "This is an irreversible replacement, use this with caution."
 
 BASES = ("Float", "Int", "Vector", "Color", "Bool", "String", "Rotation", "Matrix",
          "Menu", "Geometry", "Object", "Collection", "Image", "Material", "Texture",
@@ -164,6 +169,29 @@ def read_group_names(path):
     """Names of node groups in a .blend, without importing anything."""
     with bpy.data.libraries.load(path) as (src, dst):
         return list(src.node_groups)
+
+
+def write_report(text):
+    """Add this run to the report text. Newest run on top, older runs below,
+    only the last MAX_HISTORY runs are kept (instead of overwriting everything)."""
+    txt = bpy.data.texts.get(REPORT_TEXT) or bpy.data.texts.new(REPORT_TEXT)
+    old = txt.as_string()
+    entries = []
+    if old.strip():
+        parts = re.split(r"(?m)^(?=" + re.escape(RUN_MARK) + ")", old)
+        entries = [p.strip("\n") for p in parts if p.strip()]
+        if entries and not entries[0].startswith(RUN_MARK):
+            # report written by an older version of the addon (no marker)
+            entries[0] = RUN_MARK + "(earlier run)\n" + entries[0]
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    entries.insert(0, f"{RUN_MARK}{stamp}\n{text}")
+    entries = entries[:MAX_HISTORY]
+    txt.clear()
+    txt.write("\n\n".join(entries) + "\n")
+    try:
+        txt.cursor_set(0)            # show the newest run when the text is opened
+    except Exception:
+        pass
 
 
 # --------------------------------------------------------------------------
@@ -523,7 +551,8 @@ class PackRelocateSettings(bpy.types.PropertyGroup):
         items=[('PACK', "Pack", "Link the new groups and keep them packed in this file"),
                ('LINK', "Link", "Link the new groups; the file depends on the external .blend"),
                ('APPEND', "Append", "Link while working, make everything local at the very end "
-                                    "(no library is kept, lowest priority)")],
+                                    "(no library is kept, lowest priority). "
+                                    "IRREVERSIBLE: use with caution")],
         default='PACK')
     dry_run: BoolProperty(name="Dry run (report only)", default=False,
                           description="Analyse and report, change nothing")
@@ -717,18 +746,21 @@ def _do_relocate(op, context, cfg, lib, lib_ptr, lib_name, target, old_groups, o
               f"PACK RELOCATE  |  {'APPLIED' if apply else 'DRY RUN'}  |  mode: {mode}"
               + ("  |  in-place update" if same_path else ""),
               f"old: {lib_name}",
-              f"new: {target}",
-              "=" * 70]
+              f"new: {target}"]
+    if mode == 'APPEND' and apply:
+        header.append("!! WARNING: " + APPEND_WARNING)
+    header.append("=" * 70)
     text = rep.render(header)
     print("\n" + text + "\n")
-    txt = bpy.data.texts.get(REPORT_TEXT) or bpy.data.texts.new(REPORT_TEXT)
-    txt.clear()
-    txt.write(text)
+    write_report(text)
 
     msg = (f"{'Dry run' if not apply else 'Done'}: {len(pairs)} group(s) matched, "
            f"{rep.swapped_nodes} node(s) swapped, {rep.removed} old group(s) removed, "
            f"{rep.kept_count} kept, {len(unmatched_names)} unmatched.")
-    op.report({'WARNING'} if (rep.kept_count or unmatched_names) else {'INFO'}, msg)
+    if mode == 'APPEND' and apply:
+        msg += " WARNING: " + APPEND_WARNING
+    op.report({'WARNING'} if (rep.kept_count or unmatched_names or (mode == 'APPEND' and apply))
+              else {'INFO'}, msg)
     redraw_all(context)
     return {'FINISHED'}
 
@@ -760,6 +792,16 @@ class PACK_OT_relocate(bpy.types.Operator):
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 
+    def draw(self, context):
+        cfg = context.window_manager.pack_relocate
+        if cfg.mode == 'APPEND' and not cfg.dry_run:
+            col = self.layout.column(align=True)
+            col.alert = True
+            col.label(text="Append mode", icon='ERROR')
+            col.label(text="This is an irreversible")
+            col.label(text="replacement, use this")
+            col.label(text="with caution.")
+
     def execute(self, context):
         return run_relocate(self, context, self.library_name, self.filepath)
 
@@ -769,6 +811,17 @@ class PACK_OT_apply_matches(bpy.types.Operator):
     bl_label = "Relocate Again"
     bl_description = "Run the relocation again against the same target file, using the picked matches"
     bl_options = {'REGISTER', 'UNDO'}
+
+    def invoke(self, context, event):
+        cfg = context.window_manager.pack_relocate
+        if cfg.mode == 'APPEND' and not cfg.dry_run:
+            try:
+                return context.window_manager.invoke_confirm(
+                    self, event, title="Append mode", message=APPEND_WARNING,
+                    confirm_text="Replace anyway")
+            except (AttributeError, TypeError):
+                pass
+        return self.execute(context)
 
     def execute(self, context):
         cfg = context.window_manager.pack_relocate
@@ -839,8 +892,8 @@ class PACK_OT_clear_match(bpy.types.Operator):
 
 class PACK_OT_open_report(bpy.types.Operator):
     bl_idname = "pack.open_report"
-    bl_label = "Open Last Report"
-    bl_description = "Show the last report in a new Text Editor window"
+    bl_label = "Open Report"
+    bl_description = f"Show the report (newest run on top, last {MAX_HISTORY} runs kept) in a new Text Editor window"
 
     def execute(self, context):
         txt = bpy.data.texts.get(REPORT_TEXT)
@@ -872,6 +925,11 @@ class PACK_PT_relocate(bpy.types.Panel):
 
         layout.label(text="Replace with")
         layout.row().prop(cfg, "mode", expand=True)
+        if cfg.mode == 'APPEND':
+            wbox = layout.box()
+            wbox.alert = True
+            wbox.label(text="This is an irreversible replacement,", icon='ERROR')
+            wbox.label(text="use this with caution.")
         col = layout.column(align=True)
         col.prop(cfg, "dry_run")
         col.prop(cfg, "remove_old")
