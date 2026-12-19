@@ -1,0 +1,12 @@
+schema_version = "1.0.0"
+id = "packed_library_update"
+name = "Packed Library Update"
+version = "0.5.0"
+tagline = "Update or relocate packed node group libraries"
+maintainer = "Bradley Animation"
+type = "add-on"
+tags = ["Import-Export"]
+blender_version_min = "5.0.0"
+license = ["SPDX:GPL-3.0-or-later"]
+website = "https://github.com/Gerstmann-Bradley/Packed_Library_Update"
+copyright = ["2026 Bradley Animation"]
