@@ -1,6 +1,6 @@
 # Packed Library Update
 
-This repository contains a Blender addon that addresses the Packed Library Update issue. Made with Claude assistance. Note this addon only works for node groups and modifier.
+This repository contains a Blender addon that addresses the Packed Library Update issue. Made with Claude assistance. Note this addon currently only works for node groups and modifier. There are also no plans to publish it on the Blender Extensions platform. See the reasons below for more details.
 
 ## Background
 
